@@ -6,6 +6,9 @@
 (define-constant err-already-exists (err u104))
 (define-constant err-invalid-status (err u105))
 (define-constant err-insufficient-funds (err u106))
+(define-constant err-timeout-not-reached (err u107))
+
+(define-constant dispute-timeout-blocks u144)
 
 (define-data-var next-listing-id uint u1)
 
@@ -19,7 +22,8 @@
     price: uint,
     status: (string-ascii 20),
     created-at: uint,
-    escrow-released: bool
+    escrow-released: bool,
+    purchased-at: (optional uint)
   }
 )
 
@@ -41,7 +45,8 @@
         price: price,
         status: "active",
         created-at: stacks-block-height,
-        escrow-released: false
+        escrow-released: false,
+        purchased-at: none
       }
     )
     (var-set next-listing-id (+ listing-id u1))
@@ -59,7 +64,8 @@
       { listing-id: listing-id }
       (merge listing {
         buyer: (some tx-sender),
-        status: "purchased"
+        status: "purchased",
+        purchased-at: (some stacks-block-height)
       })
     )
     (map-set escrow-funds
@@ -105,7 +111,8 @@
       (merge listing {
         buyer: none,
         status: "active",
-        escrow-released: false
+        escrow-released: false,
+        purchased-at: none
       })
     )
     (map-delete escrow-funds { listing-id: listing-id })
@@ -203,6 +210,39 @@
       (is-eq (get status listing) "purchased")
       (is-eq (some user) (get buyer listing))
       (not (get escrow-released listing))
+    )
+    false
+  )
+)
+
+(define-public (auto-release-escrow (listing-id uint))
+  (let (
+    (listing (unwrap! (map-get? listings { listing-id: listing-id }) err-not-found))
+    (escrow (unwrap! (map-get? escrow-funds { listing-id: listing-id }) err-not-found))
+    (purchased-block (unwrap! (get purchased-at listing) err-invalid-status))
+    (timeout-block (+ purchased-block dispute-timeout-blocks))
+  )
+    (asserts! (is-eq (get status listing) "purchased") err-invalid-status)
+    (asserts! (not (get escrow-released listing)) err-invalid-status)
+    (asserts! (>= stacks-block-height timeout-block) err-timeout-not-reached)
+    (try! (as-contract (stx-transfer? (get amount escrow) tx-sender (get seller listing))))
+    (map-set listings
+      { listing-id: listing-id }
+      (merge listing {
+        status: "completed",
+        escrow-released: true
+      })
+    )
+    (map-delete escrow-funds { listing-id: listing-id })
+    (ok true)
+  )
+)
+
+(define-read-only (is-timeout-reached (listing-id uint))
+  (match (map-get? listings { listing-id: listing-id })
+    listing (match (get purchased-at listing)
+      purchased-block (>= stacks-block-height (+ purchased-block dispute-timeout-blocks))
+      false
     )
     false
   )
