@@ -9,6 +9,11 @@
 (define-constant err-timeout-not-reached (err u107))
 
 (define-constant dispute-timeout-blocks u144)
+(define-constant platform-fee-percentage u250)
+(define-constant fee-basis-points u10000)
+
+(define-data-var fee-collector principal contract-owner)
+(define-data-var collected-fees uint u0)
 
 (define-data-var next-listing-id uint u1)
 
@@ -84,7 +89,14 @@
     (asserts! (is-eq (get status listing) "purchased") err-invalid-status)
     (asserts! (is-eq (some tx-sender) (get buyer listing)) err-unauthorized)
     (asserts! (not (get escrow-released listing)) err-invalid-status)
-    (try! (as-contract (stx-transfer? (get amount escrow) tx-sender (get seller listing))))
+    (let (
+      (fee-amount (/ (* (get amount escrow) platform-fee-percentage) fee-basis-points))
+      (seller-amount (- (get amount escrow) fee-amount))
+    )
+      (try! (as-contract (stx-transfer? seller-amount tx-sender (get seller listing))))
+      (try! (as-contract (stx-transfer? fee-amount tx-sender (var-get fee-collector))))
+      (var-set collected-fees (+ (var-get collected-fees) fee-amount))
+    )
     (map-set listings
       { listing-id: listing-id }
       (merge listing {
@@ -128,9 +140,16 @@
     (asserts! (is-eq tx-sender contract-owner) err-owner-only)
     (asserts! (is-eq (get status listing) "purchased") err-invalid-status)
     (asserts! (not (get escrow-released listing)) err-invalid-status)
-    (if refund-buyer
-      (try! (as-contract (stx-transfer? (get amount escrow) tx-sender (unwrap! (get buyer listing) err-not-found))))
-      (try! (as-contract (stx-transfer? (get amount escrow) tx-sender (get seller listing))))
+    (let (
+      (fee-amount (/ (* (get amount escrow) platform-fee-percentage) fee-basis-points))
+      (refund-amount (- (get amount escrow) fee-amount))
+    )
+      (if refund-buyer
+        (try! (as-contract (stx-transfer? refund-amount tx-sender (unwrap! (get buyer listing) err-not-found))))
+        (try! (as-contract (stx-transfer? refund-amount tx-sender (get seller listing))))
+      )
+      (try! (as-contract (stx-transfer? fee-amount tx-sender (var-get fee-collector))))
+      (var-set collected-fees (+ (var-get collected-fees) fee-amount))
     )
     (map-set listings
       { listing-id: listing-id }
@@ -225,7 +244,14 @@
     (asserts! (is-eq (get status listing) "purchased") err-invalid-status)
     (asserts! (not (get escrow-released listing)) err-invalid-status)
     (asserts! (>= stacks-block-height timeout-block) err-timeout-not-reached)
-    (try! (as-contract (stx-transfer? (get amount escrow) tx-sender (get seller listing))))
+    (let (
+      (fee-amount (/ (* (get amount escrow) platform-fee-percentage) fee-basis-points))
+      (seller-amount (- (get amount escrow) fee-amount))
+    )
+      (try! (as-contract (stx-transfer? seller-amount tx-sender (get seller listing))))
+      (try! (as-contract (stx-transfer? fee-amount tx-sender (var-get fee-collector))))
+      (var-set collected-fees (+ (var-get collected-fees) fee-amount))
+    )
     (map-set listings
       { listing-id: listing-id }
       (merge listing {
@@ -246,4 +272,42 @@
     )
     false
   )
+)
+
+(define-public (set-fee-collector (new-collector principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set fee-collector new-collector)
+    (ok true)
+  )
+)
+
+(define-public (withdraw-fees)
+  (let ((fee-balance (var-get collected-fees)))
+    (asserts! (is-eq tx-sender (var-get fee-collector)) err-unauthorized)
+    (asserts! (> fee-balance u0) err-invalid-amount)
+    (try! (stx-transfer? fee-balance (as-contract tx-sender) (var-get fee-collector)))
+    (var-set collected-fees u0)
+    (ok fee-balance)
+  )
+)
+
+(define-read-only (get-platform-fee-percentage)
+  platform-fee-percentage
+)
+
+(define-read-only (get-fee-collector)
+  (var-get fee-collector)
+)
+
+(define-read-only (get-collected-fees)
+  (var-get collected-fees)
+)
+
+(define-read-only (calculate-fee (amount uint))
+  (/ (* amount platform-fee-percentage) fee-basis-points)
+)
+
+(define-read-only (calculate-net-amount (amount uint))
+  (- amount (calculate-fee amount))
 )
