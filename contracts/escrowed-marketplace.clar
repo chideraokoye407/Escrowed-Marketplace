@@ -11,6 +11,7 @@
 (define-constant dispute-timeout-blocks u144)
 (define-constant platform-fee-percentage u250)
 (define-constant fee-basis-points u10000)
+(define-constant default-listing-duration u1008)
 
 (define-data-var fee-collector principal contract-owner)
 (define-data-var collected-fees uint u0)
@@ -28,7 +29,8 @@
     status: (string-ascii 20),
     created-at: uint,
     escrow-released: bool,
-    purchased-at: (optional uint)
+    purchased-at: (optional uint),
+    expires-at: uint
   }
 )
 
@@ -51,7 +53,8 @@
         status: "active",
         created-at: stacks-block-height,
         escrow-released: false,
-        purchased-at: none
+        purchased-at: none,
+        expires-at: (+ stacks-block-height default-listing-duration)
       }
     )
     (var-set next-listing-id (+ listing-id u1))
@@ -64,6 +67,7 @@
     (asserts! (is-eq (get status listing) "active") err-invalid-status)
     (asserts! (is-none (get buyer listing)) err-already-exists)
     (asserts! (not (is-eq tx-sender (get seller listing))) err-unauthorized)
+    (asserts! (< stacks-block-height (get expires-at listing)) err-invalid-status)
     (try! (stx-transfer? (get price listing) tx-sender (as-contract tx-sender)))
     (map-set listings
       { listing-id: listing-id }
@@ -310,4 +314,69 @@
 
 (define-read-only (calculate-net-amount (amount uint))
   (- amount (calculate-fee amount))
+)
+
+(define-public (extend-listing (listing-id uint) (additional-blocks uint))
+  (let ((listing (unwrap! (map-get? listings { listing-id: listing-id }) err-not-found)))
+    (asserts! (is-eq tx-sender (get seller listing)) err-unauthorized)
+    (asserts! (is-eq (get status listing) "active") err-invalid-status)
+    (map-set listings
+      { listing-id: listing-id }
+      (merge listing {
+        expires-at: (+ (get expires-at listing) additional-blocks)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (mark-expired (listing-id uint))
+  (let ((listing (unwrap! (map-get? listings { listing-id: listing-id }) err-not-found)))
+    (asserts! (is-eq (get status listing) "active") err-invalid-status)
+    (asserts! (>= stacks-block-height (get expires-at listing)) err-invalid-status)
+    (map-set listings
+      { listing-id: listing-id }
+      (merge listing { status: "expired" })
+    )
+    (ok true)
+  )
+)
+
+(define-public (renew-listing (listing-id uint))
+  (let ((listing (unwrap! (map-get? listings { listing-id: listing-id }) err-not-found)))
+    (asserts! (is-eq tx-sender (get seller listing)) err-unauthorized)
+    (asserts! (or (is-eq (get status listing) "expired") (is-eq (get status listing) "active")) err-invalid-status)
+    (map-set listings
+      { listing-id: listing-id }
+      (merge listing {
+        status: "active",
+        expires-at: (+ stacks-block-height default-listing-duration)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (is-listing-expired (listing-id uint))
+  (match (map-get? listings { listing-id: listing-id })
+    listing (>= stacks-block-height (get expires-at listing))
+    false
+  )
+)
+
+(define-read-only (get-listing-expiration (listing-id uint))
+  (match (map-get? listings { listing-id: listing-id })
+    listing (some (get expires-at listing))
+    none
+  )
+)
+
+(define-read-only (blocks-until-expiry (listing-id uint))
+  (match (map-get? listings { listing-id: listing-id })
+    listing (if (> (get expires-at listing) stacks-block-height)
+              (some (- (get expires-at listing) stacks-block-height))
+              (some u0)
+            )
+    none
+  )
 )
