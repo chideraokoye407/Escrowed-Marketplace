@@ -7,6 +7,8 @@
 (define-constant err-invalid-status (err u105))
 (define-constant err-insufficient-funds (err u106))
 (define-constant err-timeout-not-reached (err u107))
+(define-constant err-offer-exists (err u108))
+(define-constant err-offer-too-low (err u109))
 
 (define-constant dispute-timeout-blocks u144)
 (define-constant platform-fee-percentage u250)
@@ -17,6 +19,7 @@
 (define-data-var collected-fees uint u0)
 
 (define-data-var next-listing-id uint u1)
+(define-data-var next-offer-id uint u1)
 
 (define-map listings
   { listing-id: uint }
@@ -37,6 +40,22 @@
 (define-map escrow-funds
   { listing-id: uint }
   { amount: uint, deposited-by: principal }
+)
+
+(define-map offers
+  { offer-id: uint }
+  {
+    listing-id: uint,
+    buyer: principal,
+    offer-amount: uint,
+    status: (string-ascii 20),
+    created-at: uint
+  }
+)
+
+(define-map listing-offers
+  { listing-id: uint, buyer: principal }
+  { offer-id: uint }
 )
 
 (define-public (create-listing (title (string-ascii 100)) (description (string-ascii 500)) (price uint))
@@ -378,5 +397,111 @@
               (some u0)
             )
     none
+  )
+)
+
+(define-public (make-offer (listing-id uint) (offer-amount uint))
+  (let (
+    (listing (unwrap! (map-get? listings { listing-id: listing-id }) err-not-found))
+    (offer-id (var-get next-offer-id))
+    (existing-offer (map-get? listing-offers { listing-id: listing-id, buyer: tx-sender }))
+  )
+    (asserts! (is-eq (get status listing) "active") err-invalid-status)
+    (asserts! (< stacks-block-height (get expires-at listing)) err-invalid-status)
+    (asserts! (not (is-eq tx-sender (get seller listing))) err-unauthorized)
+    (asserts! (> offer-amount u0) err-invalid-amount)
+    (asserts! (is-none existing-offer) err-offer-exists)
+    (map-set offers
+      { offer-id: offer-id }
+      {
+        listing-id: listing-id,
+        buyer: tx-sender,
+        offer-amount: offer-amount,
+        status: "pending",
+        created-at: stacks-block-height
+      }
+    )
+    (map-set listing-offers
+      { listing-id: listing-id, buyer: tx-sender }
+      { offer-id: offer-id }
+    )
+    (var-set next-offer-id (+ offer-id u1))
+    (ok offer-id)
+  )
+)
+
+(define-public (accept-offer (offer-id uint))
+  (let (
+    (offer (unwrap! (map-get? offers { offer-id: offer-id }) err-not-found))
+    (listing (unwrap! (map-get? listings { listing-id: (get listing-id offer) }) err-not-found))
+  )
+    (asserts! (is-eq tx-sender (get seller listing)) err-unauthorized)
+    (asserts! (is-eq (get status listing) "active") err-invalid-status)
+    (asserts! (is-eq (get status offer) "pending") err-invalid-status)
+    (asserts! (< stacks-block-height (get expires-at listing)) err-invalid-status)
+    (try! (stx-transfer? (get offer-amount offer) (get buyer offer) (as-contract tx-sender)))
+    (map-set listings
+      { listing-id: (get listing-id offer) }
+      (merge listing {
+        buyer: (some (get buyer offer)),
+        status: "purchased",
+        purchased-at: (some stacks-block-height),
+        price: (get offer-amount offer)
+      })
+    )
+    (map-set escrow-funds
+      { listing-id: (get listing-id offer) }
+      { amount: (get offer-amount offer), deposited-by: (get buyer offer) }
+    )
+    (map-set offers
+      { offer-id: offer-id }
+      (merge offer { status: "accepted" })
+    )
+    (ok true)
+  )
+)
+
+(define-public (reject-offer (offer-id uint))
+  (let (
+    (offer (unwrap! (map-get? offers { offer-id: offer-id }) err-not-found))
+    (listing (unwrap! (map-get? listings { listing-id: (get listing-id offer) }) err-not-found))
+  )
+    (asserts! (is-eq tx-sender (get seller listing)) err-unauthorized)
+    (asserts! (is-eq (get status offer) "pending") err-invalid-status)
+    (map-set offers
+      { offer-id: offer-id }
+      (merge offer { status: "rejected" })
+    )
+    (ok true)
+  )
+)
+
+(define-public (cancel-offer (offer-id uint))
+  (let ((offer (unwrap! (map-get? offers { offer-id: offer-id }) err-not-found)))
+    (asserts! (is-eq tx-sender (get buyer offer)) err-unauthorized)
+    (asserts! (is-eq (get status offer) "pending") err-invalid-status)
+    (map-set offers
+      { offer-id: offer-id }
+      (merge offer { status: "cancelled" })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-offer (offer-id uint))
+  (map-get? offers { offer-id: offer-id })
+)
+
+(define-read-only (get-buyer-offer-for-listing (listing-id uint) (buyer principal))
+  (match (map-get? listing-offers { listing-id: listing-id, buyer: buyer })
+    entry (map-get? offers { offer-id: (get offer-id entry) })
+    none
+  )
+)
+
+(define-read-only (has-pending-offer (listing-id uint) (buyer principal))
+  (match (get-buyer-offer-for-listing listing-id buyer)
+    offer (is-eq (get status offer) "pending")
+    false
   )
 )
