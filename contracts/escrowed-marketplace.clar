@@ -21,6 +21,18 @@
 (define-data-var next-listing-id uint u1)
 (define-data-var next-offer-id uint u1)
 
+(define-map approved-sellers
+  { seller: principal }
+  { approved: bool }
+)
+
+(define-read-only (is-approved-seller (p principal))
+  (match (map-get? approved-sellers { seller: p })
+    entry (get approved entry)
+    false
+  )
+)
+
 (define-map listings
   { listing-id: uint }
   {
@@ -61,6 +73,7 @@
 (define-public (create-listing (title (string-ascii 100)) (description (string-ascii 500)) (price uint))
   (let ((listing-id (var-get next-listing-id)))
     (asserts! (> price u0) err-invalid-amount)
+    (asserts! (is-approved-seller tx-sender) err-unauthorized)
     (map-set listings
       { listing-id: listing-id }
       {
@@ -78,6 +91,22 @@
     )
     (var-set next-listing-id (+ listing-id u1))
     (ok listing-id)
+  )
+)
+
+(define-public (approve-seller (p principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-set approved-sellers { seller: p } { approved: true })
+    (ok true)
+  )
+)
+
+(define-public (revoke-seller (p principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-delete approved-sellers { seller: p })
+    (ok true)
   )
 )
 
